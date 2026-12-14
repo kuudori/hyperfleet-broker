@@ -113,15 +113,21 @@ func ProvisionEventStore(ctx context.Context, adminDSN string) (string, error) {
 		return "", fmt.Errorf("failed to run event log maintenance: %w", err)
 	}
 	old := time.Now().UTC().Add(-eventLogOldPartitionAge).Truncate(24 * time.Hour)
-	stmt := fmt.Sprintf(
-		`CREATE TABLE IF NOT EXISTS event_store.broker_events_%s PARTITION OF event_store.broker_events
-			FOR VALUES FROM ('%s') TO ('%s')`,
-		old.Format("20060102"), old.Format("2006-01-02"), old.AddDate(0, 0, 1).Format("2006-01-02"))
-	if _, err = owner.Exec(ctx, stmt); err != nil {
+	if _, err = owner.Exec(ctx, EventPartitionSQL(old)); err != nil {
 		return "", fmt.Errorf("failed to create old event log partition: %w", err)
 	}
 
 	return dsnWithUser(adminDSN, EventStoreAppRole)
+}
+
+// EventPartitionSQL gives the maintenance routine ownership even when an admin creates the partition.
+func EventPartitionSQL(day time.Time) string {
+	start := day.UTC().Truncate(24 * time.Hour)
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS event_store.broker_events_%[1]s PARTITION OF event_store.broker_events
+		FOR VALUES FROM ('%[2]s') TO ('%[3]s');
+		ALTER TABLE event_store.broker_events_%[1]s OWNER TO %[4]s;`,
+		start.Format("20060102"), start.Format(time.RFC3339),
+		start.AddDate(0, 0, 1).Format(time.RFC3339), EventStoreMigrateRole)
 }
 
 // connectSimple connects through the simple protocol, which runs a

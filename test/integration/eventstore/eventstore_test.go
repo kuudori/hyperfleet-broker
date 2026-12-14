@@ -403,26 +403,31 @@ func TestMaintenanceRoutine(t *testing.T) {
 
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	old := today.AddDate(0, 0, -10)
-	oldPartition := "broker_events_" + old.Format("20060102")
+	older := old.AddDate(0, 0, -1)
 	tomorrowPartition := "broker_events_" + today.AddDate(0, 0, 1).Format("20060102")
 	_, err = owner.Exec(ctx, fmt.Sprintf(`
 		SELECT event_store.broker_maintenance(259200);
-		CREATE TABLE event_store.%s PARTITION OF event_store.broker_events
-			FOR VALUES FROM ('%s') TO ('%s');
-		DROP TABLE event_store.%s;`,
-		oldPartition, old.Format(time.RFC3339), old.AddDate(0, 0, 1).Format(time.RFC3339), tomorrowPartition))
+		DROP TABLE event_store.%s;`, tomorrowPartition))
 	require.NoError(t, err)
+	for _, day := range []time.Time{older, old} {
+		_, err = owner.Exec(ctx, testutil.EventPartitionSQL(day))
+		require.NoError(t, err)
+	}
 
 	_, err = owner.Exec(ctx, `
 		INSERT INTO event_store.broker_events (topic, seq, payload, created_at)
-		SELECT 't', seq, '{}', CASE WHEN seq <= 5 THEN $1::timestamptz ELSE $2::timestamptz END
-		FROM generate_series(1, 7) AS seq`, old, today)
+		SELECT 't', seq, '{}', CASE
+			WHEN seq <= 3 THEN $1::timestamptz
+			WHEN seq <= 5 THEN $2::timestamptz
+			ELSE $3::timestamptz END
+		FROM generate_series(1, 7) AS seq`, older, old, today)
 	require.NoError(t, err)
 	_, err = owner.Exec(ctx, `
 		INSERT INTO event_store.broker_ranges (topic, subscription_id, range_start, range_end, state, owner, lease_expires)
 			VALUES ('t', 's', 0, 3, 'done', 'o', NOW()),
 			       ('t', 's', 3, 5, 'pending', 'o', NOW()),
-			       ('t', 's', 5, 7, 'pending', 'o', NOW()),
+			       ('t', 's', 5, 6, 'pending', 'o', NOW()),
+			       ('t', 's', 6, 7, 'pending', 'o', NOW()),
 			       ('u', 's', 0, 2, 'pending', 'o', NOW());
 		INSERT INTO event_store.broker_cursors (topic, subscription_id, acked, reserved) VALUES ('t', 's', 3, 7);
 		INSERT INTO event_store.broker_subscriptions (topic, subscription_id, last_seen)
@@ -483,10 +488,12 @@ func TestMaintenanceRoutine(t *testing.T) {
 		`, tomorrowPartition).Scan(&partitionOwner))
 		assert.Equal(t, migrateRole, partitionOwner)
 
-		var oldPartitionExists bool
-		require.NoError(t, owner.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`,
-			"event_store."+oldPartition).Scan(&oldPartitionExists))
-		assert.False(t, oldPartitionExists)
+		for _, day := range []time.Time{older, old} {
+			partition := "event_store.broker_events_" + day.Format("20060102")
+			var exists bool
+			require.NoError(t, owner.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, partition).Scan(&exists))
+			assert.False(t, exists, "%s should be dropped", partition)
+		}
 
 		var sequences []int64
 		require.NoError(t, owner.QueryRow(ctx, `
@@ -497,14 +504,14 @@ func TestMaintenanceRoutine(t *testing.T) {
 		var rangesUnchanged, cursorsUnchanged, subscriptionsUnchanged bool
 		require.NoError(t, owner.QueryRow(ctx, `
 			SELECT
-				(SELECT count(*) = 1 AND bool_and(topic = 't' AND subscription_id = 's'
-					AND range_start = 5 AND range_end = 7 AND state = 'pending') FROM event_store.broker_ranges),
+				(SELECT count(*) = 2 AND bool_and(topic = 't' AND subscription_id = 's'
+					AND (range_start, range_end) IN ((5, 6), (6, 7)) AND state = 'pending') FROM event_store.broker_ranges),
 				(SELECT count(*) = 1 AND bool_and(topic = 't' AND subscription_id = 's'
 					AND acked = 3 AND reserved = 7) FROM event_store.broker_cursors),
 				(SELECT count(*) = 1 AND bool_and(topic = 't' AND subscription_id = 's'
 					AND last_seen = '2026-01-01T00:00:00Z') FROM event_store.broker_subscriptions)
 		`).Scan(&rangesUnchanged, &cursorsUnchanged, &subscriptionsUnchanged))
-		assert.True(t, rangesUnchanged, "only the pending range overlapping retained events should remain")
+		assert.True(t, rangesUnchanged, "ranges ending at or above the oldest sequence should remain")
 		assert.True(t, cursorsUnchanged)
 		assert.True(t, subscriptionsUnchanged)
 	})

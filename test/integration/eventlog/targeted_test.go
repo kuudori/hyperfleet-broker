@@ -430,19 +430,12 @@ func TestRetentionReaperRotatesPartitions(t *testing.T) {
 	oldPartition := "broker_events_" + old.Format("20060102")
 	fixturePartition := "broker_events_" + fixture.Format("20060102")
 	tomorrowPartition := "broker_events_" + today.AddDate(0, 0, 1).Format("20060102")
-	_, err = pool.Exec(ctx, fmt.Sprintf(`
-		DROP TABLE event_store.%s;
-		CREATE TABLE event_store.%s PARTITION OF event_store.broker_events
-			FOR VALUES FROM ('%s') TO ('%s');
-		ALTER TABLE event_store.%s OWNER TO %s;
-		CREATE TABLE IF NOT EXISTS event_store.%s PARTITION OF event_store.broker_events
-			FOR VALUES FROM ('%s') TO ('%s');
-		ALTER TABLE event_store.%s OWNER TO %s;`,
-		tomorrowPartition, oldPartition, old.Format(time.RFC3339), old.AddDate(0, 0, 1).Format(time.RFC3339),
-		oldPartition, testutil.EventStoreMigrateRole,
-		fixturePartition, fixture.Format(time.RFC3339), fixture.AddDate(0, 0, 1).Format(time.RFC3339),
-		fixturePartition, testutil.EventStoreMigrateRole))
+	_, err = pool.Exec(ctx, fmt.Sprintf("DROP TABLE event_store.%s", tomorrowPartition))
 	require.NoError(t, err)
+	for _, day := range []time.Time{old, fixture} {
+		_, err = pool.Exec(ctx, testutil.EventPartitionSQL(day))
+		require.NoError(t, err)
+	}
 
 	configMap := postgresConfigMap(sharedAppDSN)
 	configMap["broker.postgres.retention"] = "72h"
