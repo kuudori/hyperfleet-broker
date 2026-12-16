@@ -2,7 +2,6 @@ package testutil
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
 	"os"
 	"time"
@@ -13,9 +12,6 @@ import (
 
 	"github.com/openshift-hyperfleet/hyperfleet-broker/broker"
 )
-
-//go:embed maintenance_routine.sql
-var maintenanceRoutineSQL string
 
 const (
 	eventLogFixtureRetention = 24 * time.Hour
@@ -78,8 +74,8 @@ func StartPostgresContainer(
 // deployment does and returns the DSN for the runtime role: it performs the
 // platform admin's steps (ProvisionEventStoreDatabase), runs the event_store
 // migrations through broker.MigrateEventStore as event_store_migrate,
-// installs the maintenance routine stand-in, creates the live daily
-// partitions, and adds an old partition for the retention tests. In this
+// runs the migrated maintenance routine to create the live daily partitions,
+// and adds an old partition for the retention tests. In this
 // database only, the admin role's search_path is pinned to event_store, so
 // tests can inspect the tables through adminDSN with unqualified names.
 func ProvisionEventStore(ctx context.Context, adminDSN string) (string, error) {
@@ -106,32 +102,32 @@ func ProvisionEventStore(ctx context.Context, adminDSN string) (string, error) {
 		return "", fmt.Errorf("failed to migrate event_store: %w", err)
 	}
 
-	// The routine and every partition belong to the migration role, so
-	// the routine (SECURITY DEFINER) can drop the partitions it rotates.
+	// The fixture partition must have the routine's owner so the routine can drop it.
 	owner, err := connectSimple(ctx, migrateDSN)
 	if err != nil {
 		return "", err
 	}
 	defer CloseConn(owner)
-	// TODO(HYPERFLEET-1878): drop this install when the routine ships as a
-	// migration; MigrateEventStore above then installs it.
-	if _, err = owner.Exec(ctx, maintenanceRoutineSQL); err != nil {
-		return "", fmt.Errorf("failed to install the maintenance routine stand-in: %w", err)
-	}
 	if _, err = owner.Exec(ctx, `SELECT event_store.broker_maintenance($1)`,
 		eventLogFixtureRetention.Seconds()); err != nil {
 		return "", fmt.Errorf("failed to run event log maintenance: %w", err)
 	}
 	old := time.Now().UTC().Add(-eventLogOldPartitionAge).Truncate(24 * time.Hour)
-	stmt := fmt.Sprintf(
-		`CREATE TABLE IF NOT EXISTS event_store.broker_events_%s PARTITION OF event_store.broker_events
-			FOR VALUES FROM ('%s') TO ('%s')`,
-		old.Format("20060102"), old.Format("2006-01-02"), old.AddDate(0, 0, 1).Format("2006-01-02"))
-	if _, err = owner.Exec(ctx, stmt); err != nil {
+	if _, err = owner.Exec(ctx, EventPartitionSQL(old)); err != nil {
 		return "", fmt.Errorf("failed to create old event log partition: %w", err)
 	}
 
 	return dsnWithUser(adminDSN, EventStoreAppRole)
+}
+
+// EventPartitionSQL gives the maintenance routine ownership even when an admin creates the partition.
+func EventPartitionSQL(day time.Time) string {
+	start := day.UTC().Truncate(24 * time.Hour)
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS event_store.broker_events_%[1]s PARTITION OF event_store.broker_events
+		FOR VALUES FROM ('%[2]s') TO ('%[3]s');
+		ALTER TABLE event_store.broker_events_%[1]s OWNER TO %[4]s;`,
+		start.Format("20060102"), start.Format(time.RFC3339),
+		start.AddDate(0, 0, 1).Format(time.RFC3339), EventStoreMigrateRole)
 }
 
 // connectSimple connects through the simple protocol, which runs a
